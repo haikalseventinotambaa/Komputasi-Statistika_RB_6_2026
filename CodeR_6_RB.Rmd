@@ -1,0 +1,776 @@
+---
+title: "Modul Praktikum Data Wrangling: Pengolahan Data Hotspot Wilayah Sumbagsel Tahun 2023"
+subtitle: "Tugas Besar Mata Kuliah Komputasi Statistik"
+author: "Haikal Seventino Tamba"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+## Alur Pengerjaan
+
+Alur pengerjaan dalam modul ini adalah:
+
+1.  Membaca dataset hotspot Indonesia tahun 2023 (`indonesia2023.csv`).
+2.  Menggunakan data batas administrasi provinsi dalam format GeoJSON.
+3.  Melakukan *spatial join* untuk memilih titik hotspot yang berada di lima provinsi Sumbagsel.
+4.  Menyimpan hasil seleksi sebagai `hotspot_sumbagsel_2023.csv`.
+5.  Melakukan *Data Selection*, *Data Profiling*, *Data Cleaning*, *Data Transformation*, *Data Aggregation*, dan *Data Validation*.
+6.  Mengekspor dataset hasil pengolahan sebagai `hotspot_sumbagsel_2023_clean.csv`.
+
+Hasil seleksi spasial yang telah diperoleh sebelumnya adalah 9.278 baris dan 16 kolom, dengan rincian:
+
+| Provinsi                  | Jumlah hotspot |
+|---------------------------|---------------:|
+| Sumatera Selatan          |          6.278 |
+| Lampung                   |          1.247 |
+| Kepulauan Bangka Belitung |            899 |
+| Jambi                     |            630 |
+| Bengkulu                  |            224 |
+| **Total**                 |      **9.278** |
+
+## Persiapan Library
+
+Jalankan instalasi package berikut satu kali apabila package belum tersedia:
+
+```{r install-packages, eval=FALSE}
+install.packages(c(
+  "readr", "dplyr", "tidyr", "lubridate",
+  "ggplot2", "knitr", "sf", "stringr"
+))
+```
+
+Muat package yang digunakan:
+
+```{r load-libraries}
+library(readr)
+library(dplyr)
+library(tidyr)
+library(lubridate)
+library(ggplot2)
+library(knitr)
+library(sf)
+library(stringr)
+```
+
+# Persiapan Data: Akuisisi dan Seleksi Spasial Sumbagsel
+
+## 1. Tujuan
+
+Membaca dataset hotspot Indonesia tahun 2023, menghubungkan koordinat hotspot dengan batas administrasi provinsi, kemudian mempertahankan titik yang berada di lima provinsi Sumbagsel.
+
+## 2. Membaca Dataset Hotspot Indonesia 2023
+
+```{r baca-data-awal}
+# Membaca dataset hotspot seluruh Indonesia
+hotspot_indonesia <- read_csv("indonesia2023.csv")
+
+# Memeriksa dimensi, struktur, dan beberapa baris data
+dim(hotspot_indonesia)
+glimpse(hotspot_indonesia)
+head(hotspot_indonesia, 5)
+```
+
+## 3. Membaca GeoJSON dan Memilih Lima Provinsi
+
+GeoJSON berisi geometri batas administrasi provinsi. Data ini digunakan sebagai acuan lokasi untuk menentukan provinsi tempat setiap titik hotspot berada.
+
+```{r baca-geojson-provinsi}
+# Alamat GeoJSON batas administrasi provinsi Indonesia
+url_geo <- "https://raw.githubusercontent.com/aaronsanger/idn-geojson/main/provinces.geojson"
+
+# Mengunduh GeoJSON jika file belum tersedia
+if (!file.exists("provinces.geojson")) {
+  download.file(
+    url_geo,
+    destfile = "provinces.geojson",
+    mode = "wb"
+  )
+}
+
+# Membaca data batas provinsi
+batas_provinsi <- st_read("provinces.geojson", quiet = TRUE)
+
+# Daftar nama lima provinsi Sumbagsel sesuai format data (huruf kapital)
+provinsi_sumbagsel <- c(
+  "JAMBI",
+  "SUMATERA SELATAN",
+  "BENGKULU",
+  "LAMPUNG",
+  "KEPULAUAN BANGKA BELITUNG"
+)
+
+# Memeriksa nama kolom pada GeoJSON
+names(batas_provinsi)
+
+# Mendeteksi kolom yang berisi nama provinsi
+kandidat_kolom <- c("NAME_1", "name_1", "NAME", "name", "provinsi", "province")
+kolom_nama <- kandidat_kolom[kandidat_kolom %in% names(batas_provinsi)][1]
+
+if (length(kolom_nama) == 0 || is.na(kolom_nama)) {
+  stop("Kolom nama provinsi tidak ditemukan. Periksa names(batas_provinsi).")
+}
+
+# Menyeragamkan nama kolom dan memilih lima provinsi
+batas_sumbagsel <- batas_provinsi %>%
+  mutate(nama_provinsi = toupper(trimws(as.character(.data[[kolom_nama]])))) %>%
+  filter(nama_provinsi %in% provinsi_sumbagsel)
+
+# Memastikan lima provinsi ditemukan
+stopifnot(n_distinct(batas_sumbagsel$nama_provinsi) == 5)
+
+sort(unique(batas_sumbagsel$nama_provinsi))
+```
+
+## 4. Memperbaiki Geometri dan Melakukan Spatial Join
+
+```{r spatial-join-sumbagsel}
+# Menonaktifkan pemeriksaan S2 sementara untuk menghindari
+# masalah topologi pada geometri tertentu
+sf_use_s2(FALSE)
+
+# Memastikan sistem koordinat poligon adalah WGS 84
+if (is.na(st_crs(batas_sumbagsel))) {
+  st_crs(batas_sumbagsel) <- 4326
+}
+
+batas_sumbagsel <- batas_sumbagsel %>%
+  st_transform(crs = 4326) %>%
+  st_make_valid() %>%
+  st_collection_extract("POLYGON")
+
+# Memastikan kolom koordinat tersedia
+stopifnot(all(c("latitude", "longitude") %in% names(hotspot_indonesia)))
+
+# Menghindari nama kolom nama_provinsi yang mungkin sudah ada
+hotspot_asli <- hotspot_indonesia %>%
+  select(-any_of("nama_provinsi"))
+
+# Mengubah koordinat menjadi objek titik spasial
+hotspot_sf <- st_as_sf(
+  hotspot_asli,
+  coords = c("longitude", "latitude"),
+  crs = 4326,
+  remove = FALSE
+)
+
+# Menghubungkan titik hotspot dengan poligon provinsi
+hasil_spasial <- st_join(
+  hotspot_sf,
+  batas_sumbagsel %>% select(nama_provinsi),
+  join = st_within,
+  left = FALSE
+)
+
+# Mengubah kembali objek spasial menjadi tabel biasa
+data_hotspot <- hasil_spasial %>%
+  st_drop_geometry() %>%
+  select(all_of(names(hotspot_asli)), nama_provinsi)
+
+# Memeriksa jumlah data dan distribusi per provinsi
+dim(data_hotspot)
+
+ringkasan_spasial <- data_hotspot %>%
+  count(nama_provinsi, name = "jumlah_hotspot", sort = TRUE)
+
+kable(
+  ringkasan_spasial,
+  caption = "Jumlah Titik Hotspot Hasil Seleksi Spasial per Provinsi"
+)
+
+# Menyimpan dataset hasil seleksi spasial
+write_csv(data_hotspot, "hotspot_sumbagsel_2023.csv")
+```
+
+## 5. Penjelasan Proses
+
+- `st_read()` membaca file GeoJSON menjadi objek spasial.
+- `st_make_valid()` memperbaiki geometri yang tidak valid.
+- `st_as_sf()` mengubah kolom longitude dan latitude menjadi geometri titik.
+- `st_join()` menghubungkan titik hotspot dengan poligon provinsi. Argumen `left = FALSE` mempertahankan titik yang cocok dengan poligon.
+- `st_drop_geometry()` menghapus geometri setelah nama provinsi diperoleh.
+- `write_csv()` menyimpan hasil seleksi ke file CSV.
+
+## 6. Interpretasi
+
+Hasil seleksi spasial yang telah diperoleh sebelumnya berjumlah 9.278 observasi dan 16 kolom. Distribusi per provinsi ditampilkan kembali oleh tabel `ringkasan_spasial`. Pastikan hasil yang muncul sesuai dengan hasil seleksi yang telah diverifikasi.
+
+**Kesimpulan:** Dataset nasional telah diseleksi secara spasial untuk memperoleh data hotspot lima provinsi Sumbagsel. Dataset hasil seleksi menjadi masukan untuk tahapan Data Wrangling berikutnya.
+
+------------------------------------------------------------------------
+
+# Tahap 1 – Data Selection
+
+## 1. Tujuan
+
+Memastikan data yang digunakan hanya berasal dari lima provinsi Sumbagsel dan memilih kolom yang diperlukan untuk proses pengolahan.
+
+## 2. Kode R
+
+```{r tahap1-data-selection}
+# Membaca kembali dataset hasil seleksi spasial
+data_sumbagsel_raw <- read_csv("hotspot_sumbagsel_2023.csv")
+
+# Memeriksa provinsi yang terdapat di dalam dataset
+provinsi_dalam_data <- unique(data_sumbagsel_raw$nama_provinsi)
+
+# Memeriksa apakah terdapat provinsi di luar wilayah penelitian
+provinsi_luar <- setdiff(provinsi_dalam_data, provinsi_sumbagsel)
+
+cat(
+  "Provinsi dalam dataset:",
+  paste(provinsi_dalam_data, collapse = ", "),
+  "\n"
+)
+cat("Jumlah provinsi di luar Sumbagsel:", length(provinsi_luar), "\n")
+
+# Memilih baris dan kolom yang diperlukan
+data_selected <- data_sumbagsel_raw %>%
+  filter(nama_provinsi %in% provinsi_sumbagsel) %>%
+  select(
+    nama_provinsi, acq_date, acq_time, latitude, longitude,
+    brightness, bright_t31, frp, confidence, scan, track,
+    satellite, instrument, version, daynight, type
+  )
+
+# Menghitung jumlah dan persentase hotspot per provinsi
+ringkasan_provinsi_awal <- data_selected %>%
+  count(nama_provinsi, name = "jumlah_hotspot") %>%
+  arrange(desc(jumlah_hotspot)) %>%
+  mutate(
+    persentase = round(
+      jumlah_hotspot / sum(jumlah_hotspot) * 100,
+      2
+    )
+  )
+
+kable(
+  ringkasan_provinsi_awal,
+  caption = "Distribusi Jumlah Hotspot per Provinsi di Sumbagsel"
+)
+
+cat(
+  "Dimensi setelah Data Selection:",
+  nrow(data_selected), "baris x",
+  ncol(data_selected), "kolom\n"
+)
+```
+
+## 3. Penjelasan Kode
+
+- `unique()` menampilkan nama provinsi yang berbeda dalam dataset.
+- `setdiff()` mencari nama provinsi yang tidak termasuk daftar target.
+- `filter()` mempertahankan baris dari lima provinsi Sumbagsel.
+- `select()` memilih dan mengatur kolom yang akan digunakan.
+- `count()` menghitung jumlah hotspot pada setiap provinsi.
+
+## 4. Interpretasi
+
+Periksa bahwa jumlah provinsi di luar Sumbagsel adalah `0` dan dimensi dataset sesuai dengan hasil seleksi spasial. Persentase setiap provinsi dihitung berdasarkan jumlah observasi yang benar-benar terdapat dalam dataset.
+
+**Kesimpulan:** Tahap Data Selection memastikan cakupan wilayah dan variabel yang digunakan sudah sesuai dengan tujuan pengolahan.
+
+------------------------------------------------------------------------
+
+# Tahap 2 – Data Profiling
+
+## 1. Tujuan
+
+Memahami karakteristik dan kualitas awal dataset sebelum dilakukan pembersihan, meliputi tipe data, nilai hilang, duplikasi, statistik deskriptif, dan distribusi data.
+
+## 2. Pemeriksaan Tipe Data, Missing Values, dan Duplikasi
+
+```{r tahap2-audit-kualitas}
+# Membuat tabel tipe data dan jumlah missing values
+tipe_kolom <- data.frame(
+  Kolom = names(data_selected),
+  Tipe_Data = sapply(data_selected, function(x) class(x)[1]),
+  Missing_Values = colSums(is.na(data_selected)),
+  row.names = NULL
+)
+
+kable(
+  tipe_kolom,
+  caption = "Tipe Data dan Missing Values Setiap Kolom"
+)
+
+# Menghitung baris duplikat identik
+jumlah_duplikat <- sum(duplicated(data_selected))
+cat("Jumlah baris duplikat identik:", jumlah_duplikat, "\n")
+```
+
+## 3. Statistik Deskriptif
+
+```{r tahap2-statistik-deskriptif}
+# Memilih variabel numerik untuk diperiksa
+variabel_numerik <- data_selected %>%
+  select(
+    where(is.numeric)
+  )
+
+summary(variabel_numerik)
+```
+
+## 4. Visualisasi Distribusi Data
+
+```{r tahap2-visualisasi-confidence, fig.width=8, fig.height=4.2}
+# Histogram distribusi confidence
+ggplot(data_selected, aes(x = confidence)) +
+  geom_histogram(
+    binwidth = 5,
+    fill = "#2C7BB6",
+    color = "white"
+  ) +
+  labs(
+    title = "Distribusi Tingkat Kepercayaan Deteksi Hotspot",
+    x = "Confidence",
+    y = "Frekuensi"
+  ) +
+  theme_minimal()
+```
+
+```{r tahap2-visualisasi-provinsi, fig.width=8, fig.height=4.2}
+# Grafik jumlah hotspot per provinsi
+ggplot(
+  ringkasan_provinsi_awal,
+  aes(
+    x = reorder(nama_provinsi, jumlah_hotspot),
+    y = jumlah_hotspot
+  )
+) +
+  geom_col(fill = "#D95F02", width = 0.65) +
+  coord_flip() +
+  labs(
+    title = "Jumlah Hotspot per Provinsi di Sumbagsel",
+    x = "Provinsi",
+    y = "Jumlah Hotspot"
+  ) +
+  theme_minimal()
+```
+
+## 5. Penjelasan Kode
+
+- `class()` memeriksa tipe data setiap kolom.
+- `is.na()` mendeteksi nilai yang hilang.
+- `colSums()` menjumlahkan nilai hilang pada setiap kolom.
+- `duplicated()` mendeteksi baris yang sama persis.
+- `summary()` menghasilkan ringkasan statistik variabel.
+- `geom_histogram()` menampilkan distribusi nilai numerik.
+- `geom_col()` menampilkan perbandingan jumlah hotspot antarprovinsi.
+
+## 6. Interpretasi
+
+Gunakan tabel audit dan output statistik yang dihasilkan saat kode dijalankan untuk menjelaskan kondisi dataset. Jangan menganggap data bebas missing values atau duplikasi sebelum memeriksa hasil aktual.
+
+**Kesimpulan:** Data Profiling memberikan gambaran kualitas awal dataset dan menjadi dasar untuk menentukan tindakan pembersihan yang diperlukan.
+
+------------------------------------------------------------------------
+
+# Tahap 3 – Data Cleaning
+
+## 1. Tujuan
+
+Memeriksa kewajaran data dan membersihkan format yang diperlukan tanpa menghapus observasi valid secara sembarangan.
+
+## 2. Pemeriksaan Koordinat dan Nilai Sensor
+
+```{r tahap3-validasi-domain}
+# Memeriksa koordinat di luar rentang pemeriksaan geografis
+koordinat_tidak_valid <- data_selected %>%
+  filter(
+    is.na(latitude) | is.na(longitude) |
+      latitude < -6.5 | latitude > 0 |
+      longitude < 100.5 | longitude > 109.0
+  )
+
+cat(
+  "Jumlah koordinat di luar rentang pemeriksaan:",
+  nrow(koordinat_tidak_valid), "\n"
+)
+
+# Memeriksa nilai sensor yang tidak wajar
+nilai_tidak_wajar <- data_selected %>%
+  filter(
+    is.na(brightness) | is.na(bright_t31) |
+      is.na(confidence) | is.na(frp) |
+      brightness <= 0 | bright_t31 <= 0 |
+      confidence < 0 | confidence > 100 |
+      frp < 0
+  )
+
+cat(
+  "Jumlah baris dengan nilai sensor yang perlu diperiksa:",
+  nrow(nilai_tidak_wajar), "\n"
+)
+```
+
+## 3. Pemeriksaan dan Pembersihan Variabel Kategorik
+
+```{r tahap3-cleaning-tipe}
+# Melihat kategori unik sebelum pembersihan
+cat("Satellite:", paste(unique(data_selected$satellite), collapse = ", "), "\n")
+cat("Instrument:", paste(unique(data_selected$instrument), collapse = ", "), "\n")
+cat("Daynight:", paste(unique(data_selected$daynight), collapse = ", "), "\n")
+cat("Type:", paste(unique(data_selected$type), collapse = ", "), "\n")
+
+# Membersihkan spasi dan mengubah variabel kategori menjadi factor
+data_clean <- data_selected %>%
+  mutate(
+    across(
+      where(is.character),
+      ~ trimws(.x)
+    ),
+    nama_provinsi = factor(nama_provinsi),
+    satellite = factor(satellite),
+    instrument = factor(instrument),
+    daynight = factor(daynight),
+    type = factor(type)
+  )
+
+cat("Jumlah baris sebelum cleaning:", nrow(data_selected), "\n")
+cat("Jumlah baris setelah cleaning:", nrow(data_clean), "\n")
+```
+
+## 4. Penjelasan Kode
+
+- `filter()` digunakan untuk menampilkan baris yang perlu diperiksa berdasarkan aturan koordinat dan nilai sensor.
+- `trimws()` menghapus spasi di awal dan akhir teks.
+- `across()` menerapkan fungsi yang sama pada beberapa kolom.
+- `factor()` mengubah variabel kategorik menjadi tipe faktor.
+
+Pemeriksaan rentang koordinat di atas merupakan pemeriksaan awal berbentuk kotak batas geografis, bukan pengganti pemeriksaan spasial menggunakan poligon. Baris yang terdeteksi perlu ditinjau sebelum diputuskan untuk diperbaiki atau dihapus.
+
+## 5. Interpretasi
+
+Bandingkan jumlah baris sebelum dan sesudah cleaning. Jika jumlahnya tetap, berarti tahapan ini hanya melakukan pembersihan format dan perubahan tipe data tanpa menghapus observasi.
+
+**Kesimpulan:** Data Cleaning dilakukan berdasarkan hasil pemeriksaan kualitas dan aturan yang relevan dengan karakteristik dataset.
+
+------------------------------------------------------------------------
+
+# Tahap 4 – Data Transformation
+
+## 1. Tujuan
+
+Membentuk variabel turunan dari tanggal dan waktu perekaman hotspot agar informasi temporal lebih mudah digunakan pada tahap agregasi.
+
+## 2. Penjelasan Proses
+
+Kolom `acq_time` pada data hotspot dapat tersimpan sebagai karakter atau angka dengan panjang kurang dari empat digit. Oleh karena itu, nilainya perlu distandarkan menjadi empat karakter (`HHMM`) sebelum dipisahkan menjadi jam dan menit.
+
+## 3. Kode R
+
+```{r tahap4-data-transformation}
+# Memeriksa tipe data awal tanggal dan waktu
+class(data_clean$acq_date)
+class(data_clean$acq_time)
+head(data_clean$acq_time, 6)
+
+# Urutan nama bulan dan hari dalam Bahasa Indonesia
+daftar_bulan <- c(
+  "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+  "Juli", "Agustus", "September", "Oktober", "November", "Desember"
+)
+
+daftar_hari <- c(
+  "Minggu", "Senin", "Selasa", "Rabu",
+  "Kamis", "Jumat", "Sabtu"
+)
+
+# Transformasi tanggal dan waktu
+data_transformed <- data_clean %>%
+  mutate(
+    acq_date = ymd(acq_date),
+
+    # Mengubah acq_time menjadi teks empat karakter (HHMM)
+    waktu_hhmm = str_pad(
+      as.character(acq_time),
+      width = 4,
+      side = "left",
+      pad = "0"
+    ),
+
+    # Memisahkan jam dan menit
+    jam = as.integer(substr(waktu_hhmm, 1, 2)),
+    menit = as.integer(substr(waktu_hhmm, 3, 4)),
+
+    # Membentuk format HH:MM
+    waktu_formatted = paste0(
+      substr(waktu_hhmm, 1, 2), ":",
+      substr(waktu_hhmm, 3, 4)
+    ),
+
+    # Membentuk variabel kalender
+    tahun = year(acq_date),
+    bulan = month(acq_date),
+    nama_bulan = factor(
+      daftar_bulan[bulan],
+      levels = daftar_bulan
+    ),
+    hari = factor(
+      daftar_hari[wday(acq_date)],
+      levels = daftar_hari
+    ),
+
+    # Mengelompokkan waktu perekaman
+    kategori_waktu = case_when(
+      jam >= 5 & jam <= 10 ~ "Pagi",
+      jam >= 11 & jam <= 14 ~ "Siang",
+      jam >= 15 & jam <= 17 ~ "Sore",
+      TRUE ~ "Malam"
+    ),
+    kategori_waktu = factor(
+      kategori_waktu,
+      levels = c("Pagi", "Siang", "Sore", "Malam")
+    )
+  )
+
+# Menampilkan contoh hasil transformasi
+hasil_waktu <- data_transformed %>%
+  select(
+    acq_date, acq_time, waktu_hhmm, waktu_formatted,
+    jam, menit, tahun, bulan, nama_bulan, hari, kategori_waktu
+  )
+
+kable(
+  head(hasil_waktu, 6),
+  caption = "Contoh Hasil Transformasi Variabel Tanggal dan Waktu"
+)
+
+# Ringkasan hotspot berdasarkan kategori waktu
+ringkasan_waktu <- data_transformed %>%
+  count(kategori_waktu, name = "jumlah_hotspot") %>%
+  mutate(
+    persentase = round(
+      jumlah_hotspot / sum(jumlah_hotspot) * 100,
+      2
+    )
+  )
+
+kable(
+  ringkasan_waktu,
+  caption = "Jumlah Hotspot Berdasarkan Kategori Waktu"
+)
+```
+
+## 4. Penjelasan Kode
+
+- `ymd()` mengubah tanggal menjadi format Date.
+- `str_pad()` menambahkan nol di bagian kiri sehingga waktu memiliki empat karakter. Fungsi ini digunakan karena `acq_time` dapat bertipe character maupun numeric setelah dibaca.
+- `substr()` mengambil bagian karakter tertentu untuk memperoleh jam dan menit.
+- `year()`, `month()`, dan `wday()` mengambil informasi tahun, bulan, dan hari.
+- `case_when()` mengelompokkan waktu perekaman ke dalam kategori waktu.
+
+## 5. Interpretasi
+
+Periksa tabel contoh untuk memastikan waktu telah terbentuk dalam format `HH:MM`, serta pastikan tidak ada nilai jam atau menit yang tidak masuk akal. Distribusi kategori waktu harus diinterpretasikan berdasarkan tabel hasil eksekusi, bukan berdasarkan angka perkiraan.
+
+**Kesimpulan:** Transformasi menghasilkan variabel waktu dan kalender yang dapat digunakan untuk meringkas pola temporal hotspot.
+
+------------------------------------------------------------------------
+
+# Tahap 5 – Data Aggregation
+
+## 1. Tujuan
+
+Meringkas dataset untuk melihat jumlah hotspot dan karakteristik sensor berdasarkan provinsi, bulan, serta kombinasi provinsi dan bulan.
+
+## 2. Agregasi Berdasarkan Provinsi
+
+```{r tahap5-agregasi-provinsi}
+agregasi_provinsi <- data_transformed %>%
+  group_by(nama_provinsi) %>%
+  summarise(
+    jumlah_hotspot = n(),
+    rata_rata_brightness = mean(brightness, na.rm = TRUE),
+    rata_rata_frp = mean(frp, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(jumlah_hotspot))
+
+kable(
+  agregasi_provinsi,
+  digits = 2,
+  caption = "Ringkasan Hotspot dan Rata-Rata Metrik Sensor per Provinsi"
+)
+```
+
+## 3. Agregasi Berdasarkan Bulan
+
+```{r tahap5-agregasi-bulan}
+agregasi_bulan <- data_transformed %>%
+  group_by(bulan, nama_bulan) %>%
+  summarise(
+    jumlah_hotspot = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(bulan)
+
+kable(
+  agregasi_bulan,
+  caption = "Jumlah Hotspot per Bulan di Wilayah Sumbagsel Tahun 2023"
+)
+```
+
+```{r tahap5-grafik-bulanan, fig.width=9, fig.height=4.5}
+ggplot(
+  agregasi_bulan,
+  aes(x = nama_bulan, y = jumlah_hotspot, group = 1)
+) +
+  geom_line(color = "#B2182B", linewidth = 1) +
+  geom_point(color = "#B2182B", size = 2.5) +
+  labs(
+    title = "Tren Bulanan Jumlah Hotspot di Wilayah Sumbagsel",
+    x = "Bulan",
+    y = "Jumlah Hotspot"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+## 4. Agregasi Berdasarkan Provinsi dan Bulan
+
+```{r tahap5-agregasi-provinsi-bulan}
+# Membuat ringkasan berdasarkan provinsi dan bulan
+agregasi_prov_bulan <- data_transformed %>%
+  group_by(nama_provinsi, bulan, nama_bulan) %>%
+  summarise(
+    jumlah_hotspot = n(),
+    .groups = "drop"
+  )
+
+# Mengubah tabel dari format panjang menjadi format lebar
+tabel_prov_bulan_wide <- agregasi_prov_bulan %>%
+  select(nama_provinsi, nama_bulan, jumlah_hotspot) %>%
+  pivot_wider(
+    names_from = nama_bulan,
+    values_from = jumlah_hotspot,
+    values_fill = 0
+  )
+
+kable(
+  tabel_prov_bulan_wide,
+  caption = "Jumlah Hotspot Berdasarkan Provinsi dan Bulan"
+)
+```
+
+```{r tahap5-grafik-provinsi-bulan, fig.width=9, fig.height=4.8}
+ggplot(
+  agregasi_prov_bulan,
+  aes(
+    x = nama_bulan,
+    y = jumlah_hotspot,
+    color = nama_provinsi,
+    group = nama_provinsi
+  )
+) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 2) +
+  labs(
+    title = "Jumlah Hotspot Bulanan Menurut Provinsi",
+    x = "Bulan",
+    y = "Jumlah Hotspot",
+    color = "Provinsi"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 30, hjust = 1),
+    legend.position = "bottom"
+  )
+```
+
+## 5. Penjelasan Kode
+
+- `group_by()` mengelompokkan data berdasarkan kategori tertentu.
+- `summarise()` menghitung ringkasan setiap kelompok.
+- `n()` menghitung jumlah observasi.
+- `mean()` menghitung rata-rata nilai variabel.
+- `pivot_wider()` mengubah tabel panjang menjadi tabel lebar sehingga bulan menjadi kolom.
+
+## 6. Interpretasi
+
+Gunakan tabel dan grafik hasil eksekusi untuk mengidentifikasi provinsi dengan jumlah hotspot tertinggi serta bulan dengan jumlah hotspot terbanyak. Hindari menyimpulkan pola sebelum melihat hasil aktual.
+
+**Kesimpulan:** Data Aggregation menyederhanakan data individual menjadi ringkasan yang lebih mudah dibandingkan berdasarkan wilayah dan waktu.
+
+------------------------------------------------------------------------
+
+# Tahap 6 – Data Validation dan Export
+
+## 1. Tujuan
+
+Memeriksa kembali dataset setelah seluruh proses Data Wrangling dan menyimpan hasil akhirnya ke dalam file CSV.
+
+## 2. Kode R
+
+```{r tahap6-validasi-export}
+# Memeriksa dimensi dataset akhir
+cat("Jumlah baris final:", nrow(data_transformed), "\n")
+cat("Jumlah kolom final:", ncol(data_transformed), "\n")
+
+# Memeriksa missing values dan duplikasi
+total_na_akhir <- sum(is.na(data_transformed))
+total_dup_akhir <- sum(duplicated(data_transformed))
+
+cat("Total missing values:", total_na_akhir, "\n")
+cat("Total baris duplikat:", total_dup_akhir, "\n")
+
+# Memeriksa keberadaan variabel hasil transformasi
+kolom_baru <- c(
+  "waktu_hhmm", "jam", "menit", "waktu_formatted",
+  "tahun", "bulan", "nama_bulan", "hari", "kategori_waktu"
+)
+
+status_kolom <- kolom_baru %in% names(data_transformed)
+names(status_kolom) <- kolom_baru
+print(status_kolom)
+
+# Validasi jumlah baris dibandingkan dengan hasil Data Selection
+stopifnot(
+  nrow(data_transformed) == nrow(data_selected),
+  total_na_akhir == 0,
+  total_dup_akhir == 0,
+  all(status_kolom)
+)
+
+cat("STATUS VALIDASI: SELURUH PEMERIKSAAN LOLOS.\n")
+
+# Mengekspor dataset hasil Data Wrangling
+write_csv(
+  data_transformed,
+  "hotspot_sumbagsel_2023_clean.csv"
+)
+
+cat("Dataset tersimpan sebagai hotspot_sumbagsel_2023_clean.csv\n")
+```
+
+## 3. Penjelasan Kode
+
+- `is.na()` mendeteksi nilai yang hilang.
+- `duplicated()` mendeteksi baris duplikat.
+- `%in%` memeriksa keberadaan nama kolom.
+- `stopifnot()` menghentikan proses apabila syarat validasi tidak terpenuhi.
+- `write_csv()` mengekspor dataset hasil pengolahan ke CSV.
+
+## 4. Interpretasi
+
+Periksa jumlah baris, jumlah kolom, missing values, duplikasi, dan status setiap variabel baru. Dataset dinyatakan lolos pemeriksaan apabila seluruh syarat yang ditetapkan terpenuhi.
+
+**Kesimpulan:** Tahap Data Validation memastikan hasil pengolahan telah diperiksa sebelum disimpan sebagai dataset akhir.
